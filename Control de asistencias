@@ -1,0 +1,987 @@
+import { useState, useEffect, useCallback } from "react";
+import { MapPin, Clock, Users, BarChart3, Settings, CheckCircle, AlertCircle, XCircle, Navigation } from "lucide-react";
+
+const HORA_ENTRADA = 11 * 60;
+const TOLERANCIA = 11 * 60 + 10;
+const DESCUENTO_MIN = 1;
+const DESCUENTO_FALTA = 500;
+
+// Coordenadas de las sucursales (ACTUALIZAR CON TUS COORDENADAS REALES)
+const SUCURSALES_DEFAULT = [
+  {
+    id: "oriente",
+    nombre: "Plaza Oriente",
+    lat: 19.4326,  // CAMBIAR por coordenadas reales
+    lng: -99.1332,
+    radio: 100
+  },
+  {
+    id: "tlatelolco",
+    nombre: "Plaza Tlatelolco",
+    lat: 19.4500,  // CAMBIAR por coordenadas reales
+    lng: -99.1400,
+    radio: 100
+  },
+  {
+    id: "tepeyac",
+    nombre: "Plaza Tepeyac",
+    lat: 19.4600,  // CAMBIAR por coordenadas reales
+    lng: -99.1200,
+    radio: 100
+  },
+  {
+    id: "via515",
+    nombre: "Via 515",
+    lat: 19.4400,  // CAMBIAR por coordenadas reales
+    lng: -99.1500,
+    radio: 100
+  },
+  {
+    id: "crystal",
+    nombre: "Plaza Crystal",
+    lat: 19.4200,  // CAMBIAR por coordenadas reales
+    lng: -99.1600,
+    radio: 100
+  }
+];
+
+const STORAGE_KEYS = {
+  registros: "retardos:registros",
+  vendedores: "retardos:vendedores",
+  periodo: "retardos:periodo",
+  misDatos: "retardos:misDatos",
+  sucursales: "retardos:sucursales",
+};
+
+// Calcular distancia entre dos puntos GPS (fórmula Haversine)
+function calcularDistancia(lat1, lon1, lat2, lon2) {
+  const R = 6371e3; // Radio de la Tierra en metros
+  const φ1 = lat1 * Math.PI / 180;
+  const φ2 = lat2 * Math.PI / 180;
+  const Δφ = (lat2 - lat1) * Math.PI / 180;
+  const Δλ = (lon2 - lon1) * Math.PI / 180;
+
+  const a = Math.sin(Δφ/2) * Math.sin(Δφ/2) +
+          Math.cos(φ1) * Math.cos(φ2) *
+          Math.sin(Δλ/2) * Math.sin(Δλ/2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+
+  return R * c; // Distancia en metros
+}
+
+function timeToMinutes(t) {
+  if (!t) return null;
+  const [h, m] = t.split(":").map(Number);
+  return h * 60 + m;
+}
+
+function minutesToTime(m) {
+  const h = Math.floor(m / 60).toString().padStart(2, "0");
+  const min = (m % 60).toString().padStart(2, "0");
+  return `${h}:${min}`;
+}
+
+function calcularRetardo(horaLlegada) {
+  if (!horaLlegada) return 0;
+  const mins = timeToMinutes(horaLlegada);
+  return Math.max(0, mins - TOLERANCIA);
+}
+
+function calcularDescuento(horaLlegada, esFalta) {
+  if (esFalta) return DESCUENTO_FALTA;
+  return calcularRetardo(horaLlegada) * DESCUENTO_MIN;
+}
+
+function getEstatus(horaLlegada, esFalta) {
+  if (esFalta) return "FALTA";
+  if (!horaLlegada) return "—";
+  const mins = timeToMinutes(horaLlegada);
+  if (mins <= TOLERANCIA) return "A TIEMPO";
+  return "RETARDO";
+}
+
+function todayISO() {
+  return new Date().toISOString().split("T")[0];
+}
+
+function nowTime() {
+  const now = new Date();
+  return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+}
+
+function formatDate(iso) {
+  if (!iso) return "";
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y}`;
+}
+
+function formatPeso(n) {
+  return `$${n.toLocaleString("es-MX")}`;
+}
+
+// Componente principal
+export default function App() {
+  const [modo, setModo] = useState("vendedor"); // "vendedor" o "admin"
+  const [tab, setTab] = useState("checkin");
+  
+  // Estados del vendedor
+  const [misDatos, setMisDatos] = useState(null);
+  const [ubicacion, setUbicacion] = useState(null);
+  const [cargandoUbicacion, setCargandoUbicacion] = useState(false);
+  const [errorUbicacion, setErrorUbicacion] = useState(null);
+  
+  // Estados del admin
+  const [registros, setRegistros] = useState([]);
+  const [vendedores, setVendedores] = useState([]);
+  const [periodo, setPeriodo] = useState({ inicio: "", fin: "" });
+  const [sucursales, setSucursales] = useState(SUCURSALES_DEFAULT);
+  const [loaded, setLoaded] = useState(false);
+  const [sucursalFiltro, setSucursalFiltro] = useState("todas");
+  
+  const [toast, setToast] = useState(null);
+  const [registroEnProceso, setRegistroEnProceso] = useState(false);
+
+  const showToast = (msg, type = "ok") => {
+    setToast({ msg, type });
+    setTimeout(() => setToast(null), 3500);
+  };
+
+  // Cargar datos
+  useEffect(() => {
+    async function load() {
+      try {
+        const md = await window.storage.get(STORAGE_KEYS.misDatos);
+        if (md) {
+          setMisDatos(JSON.parse(md.value));
+          setModo("vendedor");
+        } else {
+          setModo("admin");
+        }
+      } catch {}
+      
+      try {
+        const r = await window.storage.get(STORAGE_KEYS.registros);
+        if (r) setRegistros(JSON.parse(r.value));
+      } catch {}
+      
+      try {
+        const v = await window.storage.get(STORAGE_KEYS.vendedores);
+        if (v) setVendedores(JSON.parse(v.value));
+      } catch {}
+      
+      try {
+        const p = await window.storage.get(STORAGE_KEYS.periodo);
+        if (p) setPeriodo(JSON.parse(p.value));
+      } catch {}
+      
+      try {
+        const s = await window.storage.get(STORAGE_KEYS.sucursales);
+        if (s) setSucursales(JSON.parse(s.value));
+      } catch {}
+      
+      setLoaded(true);
+    }
+    load();
+  }, []);
+
+  const saveRegistros = useCallback(async (data) => {
+    await window.storage.set(STORAGE_KEYS.registros, JSON.stringify(data));
+  }, []);
+
+  const saveVendedores = useCallback(async (data) => {
+    await window.storage.set(STORAGE_KEYS.vendedores, JSON.stringify(data));
+  }, []);
+
+  const saveMisDatos = useCallback(async (data) => {
+    await window.storage.set(STORAGE_KEYS.misDatos, JSON.stringify(data));
+  }, []);
+
+  const saveSucursales = useCallback(async (data) => {
+    await window.storage.set(STORAGE_KEYS.sucursales, JSON.stringify(data));
+  }, []);
+
+  // Obtener ubicación GPS
+  const obtenerUbicacion = () => {
+    if (!navigator.geolocation) {
+      setErrorUbicacion("Tu navegador no soporta geolocalización");
+      return;
+    }
+
+    setCargandoUbicacion(true);
+    setErrorUbicacion(null);
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const ubicActual = {
+          lat: position.coords.latitude,
+          lng: position.coords.longitude,
+          precision: position.coords.accuracy,
+          timestamp: Date.now()
+        };
+        setUbicacion(ubicActual);
+        setCargandoUbicacion(false);
+        
+        const distancia = calcularDistancia(
+          ubicActual.lat,
+          ubicActual.lng,
+          puntoVenta.lat,
+          puntoVenta.lng
+        );
+        
+        if (distancia > puntoVenta.radio) {
+          showToast(`⚠️ Estás a ${Math.round(distancia)}m del punto de venta`, "warn");
+        } else {
+          showToast("✓ Ubicación verificada correctamente", "ok");
+        }
+      },
+      (error) => {
+        setCargandoUbicacion(false);
+        if (error.code === 1) {
+          setErrorUbicacion("Debes permitir acceso a la ubicación");
+        } else if (error.code === 2) {
+          setErrorUbicacion("No se pudo obtener tu ubicación");
+        } else {
+          setErrorUbicacion("Error al obtener ubicación");
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 10000,
+        maximumAge: 0
+      }
+    );
+  };
+
+  // Registrar entrada del vendedor
+  const registrarEntrada = async () => {
+    if (!misDatos || !misDatos.sucursalId) return;
+    if (!ubicacion) {
+      showToast("Primero verifica tu ubicación GPS", "err");
+      return;
+    }
+
+    const miSucursal = sucursales.find(s => s.id === misDatos.sucursalId);
+    if (!miSucursal) {
+      showToast("Error: Sucursal no encontrada", "err");
+      return;
+    }
+
+    const distancia = calcularDistancia(
+      ubicacion.lat,
+      ubicacion.lng,
+      miSucursal.lat,
+      miSucursal.lng
+    );
+
+    const dentroDeLimite = distancia <= miSucursal.radio;
+
+    const ahora = new Date();
+    const horaActual = `${ahora.getHours().toString().padStart(2, '0')}:${ahora.getMinutes().toString().padStart(2, '0')}`;
+    
+    const nuevoRegistro = {
+      id: Date.now(),
+      fecha: todayISO(),
+      vendedor: misDatos.nombre,
+      sucursal: miSucursal.nombre,
+      sucursalId: miSucursal.id,
+      hora: horaActual,
+      esFalta: false,
+      ubicacion: {
+        lat: ubicacion.lat,
+        lng: ubicacion.lng,
+        precision: ubicacion.precision,
+        distancia: Math.round(distancia),
+        dentroDeLimite
+      },
+      notas: dentroDeLimite ? "Registro desde el punto de venta" : `⚠️ Registro fuera del punto (${Math.round(distancia)}m)`,
+    };
+
+    setRegistroEnProceso(true);
+    
+    try {
+      const registrosActuales = await window.storage.get(STORAGE_KEYS.registros);
+      const regs = registrosActuales ? JSON.parse(registrosActuales.value) : [];
+      const updated = [nuevoRegistro, ...regs];
+      await saveRegistros(updated);
+      setRegistros(updated);
+      
+      const mins = calcularRetardo(horaActual);
+      if (mins === 0) {
+        showToast("✓ Entrada registrada A TIEMPO", "ok");
+      } else {
+        showToast(`⚠️ Retardo de ${mins} min — Descuento: ${formatPeso(mins * DESCUENTO_MIN)}`, "warn");
+      }
+      
+      setUbicacion(null);
+    } catch (error) {
+      showToast("Error al guardar registro", "err");
+    } finally {
+      setRegistroEnProceso(false);
+    }
+  };
+
+  // Configurar vendedor por primera vez
+  const configurarVendedor = async (nombre, sucursalId) => {
+    if (!nombre.trim() || !sucursalId) return;
+    const datos = { nombre: nombre.trim(), sucursalId, configDate: Date.now() };
+    await saveMisDatos(datos);
+    setMisDatos(datos);
+    showToast("¡Cuenta configurada! Ya puedes registrar tu entrada", "ok");
+  };
+
+  const cerrarSesion = async () => {
+    await window.storage.delete(STORAGE_KEYS.misDatos);
+    setMisDatos(null);
+    setModo("admin");
+    showToast("Sesión cerrada");
+  };
+
+  // Filtros admin
+  const registrosFiltrados = registros.filter(r => {
+    let cumpleFecha = true;
+    let cumpleSucursal = true;
+    
+    if (periodo.inicio && periodo.fin) {
+      cumpleFecha = r.fecha >= periodo.inicio && r.fecha <= periodo.fin;
+    }
+    
+    if (sucursalFiltro !== "todas") {
+      cumpleSucursal = r.sucursalId === sucursalFiltro;
+    }
+    
+    return cumpleFecha && cumpleSucursal;
+  });
+
+  const resumenPorVendedor = () => {
+    const nombres = [...new Set(registros.map(r => r.vendedor))];
+    return nombres.map((nombre) => {
+      const regs = registrosFiltrados.filter((r) => r.vendedor === nombre);
+      const retardos = regs.filter((r) => !r.esFalta && calcularRetardo(r.hora) > 0);
+      const faltas = regs.filter((r) => r.esFalta);
+      const aTiempo = regs.filter((r) => !r.esFalta && calcularRetardo(r.hora) === 0);
+      const fueraDeRango = regs.filter((r) => r.ubicacion && !r.ubicacion.dentroDeLimite);
+      const totalMins = retardos.reduce((acc, r) => acc + calcularRetardo(r.hora), 0);
+      const descRetardos = totalMins * DESCUENTO_MIN;
+      const descFaltas = faltas.length * DESCUENTO_FALTA;
+      return {
+        nombre,
+        totalDias: regs.length,
+        aTiempo: aTiempo.length,
+        retardos: retardos.length,
+        faltas: faltas.length,
+        fueraDeRango: fueraDeRango.length,
+        totalMins,
+        descRetardos,
+        descFaltas,
+        total: descRetardos + descFaltas,
+      };
+    });
+  };
+
+  if (!loaded) {
+    return (
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100vh", background: "#0a0a0f", color: "#fff", fontFamily: "'Space Mono', monospace" }}>
+        <div style={{ textAlign: "center" }}>
+          <div style={{ fontSize: 14, marginBottom: 12 }}>⏳</div>
+          <div>Cargando sistema...</div>
+        </div>
+      </div>
+    );
+  }
+
+  // ============== MODO VENDEDOR ==============
+  if (modo === "vendedor") {
+    // Pantalla de configuración inicial
+    if (!misDatos) {
+      return (
+        <div style={{ minHeight: "100vh", background: "linear-gradient(135deg, #0a0a0f 0%, #1a1a2e 100%)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+          <style>{`
+            @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=Space+Mono:wght@400;700&display=swap');
+            * { box-sizing: border-box; margin: 0; padding: 0; }
+          `}</style>
+          
+          <div style={{ maxWidth: 400, width: "100%", background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 16, padding: 32, boxShadow: "0 20px 60px rgba(0,0,0,0.5)" }}>
+            <div style={{ textAlign: "center", marginBottom: 32 }}>
+              <div style={{ width: 64, height: 64, margin: "0 auto 16px", background: "linear-gradient(135deg, #25d366 0%, #128c7e 100%)", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <MapPin size={32} color="#fff" />
+              </div>
+              <h1 style={{ fontSize: 24, fontWeight: 800, color: "#fff", marginBottom: 8, fontFamily: "'Inter', sans-serif" }}>Control de Asistencia</h1>
+              <p style={{ fontSize: 14, color: "#888", fontFamily: "'Inter', sans-serif" }}>Configura tu cuenta para comenzar</p>
+            </div>
+            
+            <form onSubmit={(e) => { 
+              e.preventDefault(); 
+              const nombre = e.target.elements.nombre.value;
+              const sucursalId = e.target.elements.sucursal.value;
+              configurarVendedor(nombre, sucursalId); 
+            }}>
+              <label style={{ display: "block", fontSize: 12, fontWeight: 700, color: "#aaa", marginBottom: 8, textTransform: "uppercase", letterSpacing: "0.1em", fontFamily: "'Inter', sans-serif" }}>
+                Tu nombre completo
+              </label>
+              <input
+                name="nombre"
+                type="text"
+                placeholder="Ej: Juan Pérez"
+                style={{ width: "100%", background: "#0a0a0f", border: "1px solid #2a2a3e", color: "#fff", padding: "14px 16px", fontSize: 15, borderRadius: 8, marginBottom: 20, fontFamily: "'Inter', sans-serif" }}
+                autoFocus
+              />
+              
+              <label style={{ display: "block", fontSize: 12, fontWeight: 700, color: "#aaa", marginBottom: 8, textTransform: "uppercase", letterSpacing: "0.1em", fontFamily: "'Inter', sans-serif" }}>
+                Tu sucursal
+              </label>
+              <select
+                name="sucursal"
+                style={{ width: "100%", background: "#0a0a0f", border: "1px solid #2a2a3e", color: "#fff", padding: "14px 16px", fontSize: 15, borderRadius: 8, marginBottom: 24, fontFamily: "'Inter', sans-serif" }}
+              >
+                <option value="">— Selecciona tu tienda —</option>
+                {sucursales.map(s => (
+                  <option key={s.id} value={s.id}>{s.nombre}</option>
+                ))}
+              </select>
+              
+              <button type="submit" style={{ width: "100%", background: "linear-gradient(135deg, #25d366 0%, #128c7e 100%)", color: "#fff", border: "none", padding: "14px 24px", fontSize: 15, fontWeight: 700, borderRadius: 8, cursor: "pointer", fontFamily: "'Inter', sans-serif" }}>
+                Comenzar
+              </button>
+            </form>
+            
+            <div style={{ marginTop: 24, padding: 16, background: "#0a0a0f", border: "1px solid #2a2a3e", borderRadius: 8, fontSize: 12, color: "#666", lineHeight: 1.6, fontFamily: "'Inter', sans-serif" }}>
+              💡 <strong style={{ color: "#aaa" }}>Nota:</strong> La app usará GPS para verificar que estés en el punto de venta al registrar tu entrada.
+            </div>
+            
+            <button onClick={() => setModo("admin")} style={{ width: "100%", marginTop: 16, background: "none", border: "1px solid #2a2a3e", color: "#666", padding: "10px", fontSize: 12, borderRadius: 8, cursor: "pointer", fontFamily: "'Inter', sans-serif" }}>
+              Acceder como administrador
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    // Pantalla principal del vendedor
+    const horaActual = nowTime();
+    const minsRetardo = calcularRetardo(horaActual);
+    const dentroDelHorario = timeToMinutes(horaActual) <= TOLERANCIA;
+    const yaRegistroHoy = registros.some(r => r.vendedor === misDatos.nombre && r.fecha === todayISO());
+    const miSucursal = sucursales.find(s => s.id === misDatos.sucursalId);
+
+    return (
+      <div style={{ minHeight: "100vh", background: "linear-gradient(135deg, #0a0a0f 0%, #1a1a2e 100%)", fontFamily: "'Inter', sans-serif", color: "#fff" }}>
+        <style>{`
+          @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=Space+Mono:wght@400;700&display=swap');
+          * { box-sizing: border-box; margin: 0; padding: 0; }
+        `}</style>
+
+        {/* Header */}
+        <div style={{ background: "#16161f", borderBottom: "1px solid #2a2a3e", padding: "16px 20px" }}>
+          <div style={{ maxWidth: 600, margin: "0 auto", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div>
+              <div style={{ fontSize: 12, color: "#666", marginBottom: 4 }}>
+                {sucursales.find(s => s.id === misDatos.sucursalId)?.nombre || "Vendedor"}
+              </div>
+              <div style={{ fontSize: 16, fontWeight: 700 }}>{misDatos.nombre}</div>
+            </div>
+            <button onClick={cerrarSesion} style={{ background: "none", border: "1px solid #2a2a3e", color: "#888", padding: "8px 16px", fontSize: 12, borderRadius: 6, cursor: "pointer" }}>
+              Cerrar sesión
+            </button>
+          </div>
+        </div>
+
+        <div style={{ maxWidth: 600, margin: "0 auto", padding: 24 }}>
+          {/* Reloj */}
+          <div style={{ background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 16, padding: 32, textAlign: "center", marginBottom: 24 }}>
+            <div style={{ fontSize: 48, fontWeight: 800, fontFamily: "'Space Mono', monospace", marginBottom: 8 }}>{horaActual}</div>
+            <div style={{ fontSize: 14, color: "#888" }}>{new Date().toLocaleDateString('es-MX', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</div>
+            
+            {minsRetardo > 0 && !yaRegistroHoy && (
+              <div style={{ marginTop: 16, padding: "12px 20px", background: "rgba(255, 153, 0, 0.1)", border: "1px solid rgba(255, 153, 0, 0.3)", borderRadius: 8, color: "#ff9900", fontSize: 14, fontWeight: 600 }}>
+                ⚠️ Llevas {minsRetardo} min de retardo — Descuento: {formatPeso(minsRetardo * DESCUENTO_MIN)}
+              </div>
+            )}
+            
+            {dentroDelHorario && !yaRegistroHoy && (
+              <div style={{ marginTop: 16, padding: "12px 20px", background: "rgba(37, 211, 102, 0.1)", border: "1px solid rgba(37, 211, 102, 0.3)", borderRadius: 8, color: "#25d366", fontSize: 14, fontWeight: 600 }}>
+                ✓ Dentro del horario — Sin descuento
+              </div>
+            )}
+          </div>
+
+          {yaRegistroHoy ? (
+            <div style={{ background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 16, padding: 32, textAlign: "center" }}>
+              <CheckCircle size={48} color="#25d366" style={{ margin: "0 auto 16px" }} />
+              <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>¡Entrada registrada!</div>
+              <div style={{ fontSize: 14, color: "#888" }}>Ya registraste tu entrada el día de hoy</div>
+              
+              <div style={{ marginTop: 24, padding: "16px 20px", background: "#0a0a0f", borderRadius: 8, textAlign: "left" }}>
+                {(() => {
+                  const reg = registros.find(r => r.vendedor === misDatos.nombre && r.fecha === todayISO());
+                  if (!reg) return null;
+                  const est = getEstatus(reg.hora, reg.esFalta);
+                  const desc = calcularDescuento(reg.hora, reg.esFalta);
+                  return (
+                    <>
+                      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                        <span style={{ color: "#666", fontSize: 13 }}>Hora:</span>
+                        <span style={{ fontFamily: "'Space Mono', monospace", fontSize: 14, fontWeight: 600 }}>{reg.hora}</span>
+                      </div>
+                      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                        <span style={{ color: "#666", fontSize: 13 }}>Estatus:</span>
+                        <span style={{ fontSize: 13, fontWeight: 700, color: est === "A TIEMPO" ? "#25d366" : est === "RETARDO" ? "#ff9900" : "#ff4d00" }}>{est}</span>
+                      </div>
+                      {desc > 0 && (
+                        <div style={{ display: "flex", justifyContent: "space-between" }}>
+                          <span style={{ color: "#666", fontSize: 13 }}>Descuento:</span>
+                          <span style={{ fontFamily: "'Space Mono', monospace", fontSize: 14, fontWeight: 700, color: "#ff4d00" }}>{formatPeso(desc)}</span>
+                        </div>
+                      )}
+                      {reg.ubicacion && (
+                        <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid #2a2a3e", fontSize: 12, color: "#666" }}>
+                          📍 Distancia: {reg.ubicacion.distancia}m del punto
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Verificación GPS */}
+              <div style={{ background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 16, padding: 24, marginBottom: 16 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16 }}>
+                  <Navigation size={20} color="#25d366" />
+                  <div style={{ fontSize: 15, fontWeight: 700 }}>Verificación de ubicación</div>
+                </div>
+                
+                {!ubicacion && !cargandoUbicacion && (
+                  <>
+                    <p style={{ fontSize: 13, color: "#888", marginBottom: 16, lineHeight: 1.6 }}>
+                      Antes de registrar tu entrada, necesitamos verificar que estés en el punto de venta usando GPS.
+                    </p>
+                    <button 
+                      onClick={obtenerUbicacion}
+                      style={{ width: "100%", background: "linear-gradient(135deg, #25d366 0%, #128c7e 100%)", color: "#fff", border: "none", padding: "14px 24px", fontSize: 14, fontWeight: 700, borderRadius: 8, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 10 }}
+                    >
+                      <MapPin size={18} />
+                      Verificar mi ubicación
+                    </button>
+                  </>
+                )}
+                
+                {cargandoUbicacion && (
+                  <div style={{ textAlign: "center", padding: "24px 0" }}>
+                    <div style={{ fontSize: 14, color: "#888", marginBottom: 8 }}>🛰️ Obteniendo ubicación GPS...</div>
+                    <div style={{ fontSize: 12, color: "#666" }}>Esto puede tardar unos segundos</div>
+                  </div>
+                )}
+                
+                {errorUbicacion && (
+                  <div style={{ padding: "12px 16px", background: "rgba(255, 77, 0, 0.1)", border: "1px solid rgba(255, 77, 0, 0.3)", borderRadius: 8, color: "#ff4d00", fontSize: 13, marginBottom: 16 }}>
+                    {errorUbicacion}
+                  </div>
+                )}
+                
+                {ubicacion && (
+                  <div style={{ padding: "16px 20px", background: "#0a0a0f", borderRadius: 8 }}>
+                    {(() => {
+                      if (!miSucursal) return <div style={{ color: "#ff4d00" }}>Error: Sucursal no configurada</div>;
+                      const distancia = calcularDistancia(ubicacion.lat, ubicacion.lng, miSucursal.lat, miSucursal.lng);
+                      const dentroDeLimite = distancia <= miSucursal.radio;
+                      return (
+                        <>
+                          <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
+                            {dentroDeLimite ? <CheckCircle size={20} color="#25d366" /> : <AlertCircle size={20} color="#ff9900" />}
+                            <div style={{ fontSize: 14, fontWeight: 700, color: dentroDeLimite ? "#25d366" : "#ff9900" }}>
+                              {dentroDeLimite ? "✓ Dentro del punto de venta" : "⚠️ Fuera del punto de venta"}
+                            </div>
+                          </div>
+                          <div style={{ fontSize: 12, color: "#666", lineHeight: 1.6 }}>
+                            <div>📍 Distancia: <strong style={{ color: "#aaa" }}>{Math.round(distancia)}m</strong> de {miSucursal.nombre}</div>
+                            <div>🎯 Precisión GPS: <strong style={{ color: "#aaa" }}>±{Math.round(ubicacion.precision)}m</strong></div>
+                          </div>
+                          <button 
+                            onClick={obtenerUbicacion}
+                            style={{ marginTop: 12, width: "100%", background: "none", border: "1px solid #2a2a3e", color: "#888", padding: "8px", fontSize: 12, borderRadius: 6, cursor: "pointer" }}
+                          >
+                            Actualizar ubicación
+                          </button>
+                        </>
+                      );
+                    })()}
+                  </div>
+                )}
+              </div>
+
+              {/* Botón registrar */}
+              <button 
+                onClick={registrarEntrada}
+                disabled={!ubicacion || registroEnProceso}
+                style={{ 
+                  width: "100%", 
+                  background: ubicacion && !registroEnProceso ? "linear-gradient(135deg, #25d366 0%, #128c7e 100%)" : "#2a2a3e", 
+                  color: ubicacion && !registroEnProceso ? "#fff" : "#666",
+                  border: "none", 
+                  padding: "18px 24px", 
+                  fontSize: 16, 
+                  fontWeight: 800, 
+                  borderRadius: 12, 
+                  cursor: ubicacion && !registroEnProceso ? "pointer" : "not-allowed",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 12
+                }}
+              >
+                <Clock size={20} />
+                {registroEnProceso ? "Registrando..." : "Registrar Entrada"}
+              </button>
+            </>
+          )}
+
+          {/* Info */}
+          <div style={{ marginTop: 24, padding: "16px 20px", background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 12, fontSize: 12, color: "#666", lineHeight: 1.8 }}>
+            <div style={{ fontWeight: 700, color: "#aaa", marginBottom: 8 }}>ℹ️ Información del sistema</div>
+            <div>🏪 Sucursal: <strong style={{ color: "#aaa" }}>{miSucursal?.nombre || "No configurada"}</strong></div>
+            <div>🕐 Hora de entrada: <strong style={{ color: "#aaa" }}>{minutesToTime(HORA_ENTRADA)}</strong></div>
+            <div>⏱ Tolerancia: <strong style={{ color: "#aaa" }}>{minutesToTime(TOLERANCIA)}</strong></div>
+            <div>💲 Descuento: <strong style={{ color: "#aaa" }}>{formatPeso(DESCUENTO_MIN)}/min</strong></div>
+            <div>📍 Radio permitido: <strong style={{ color: "#aaa" }}>{miSucursal?.radio || 100}m</strong></div>
+          </div>
+        </div>
+
+        {/* Toast */}
+        {toast && (
+          <div style={{ 
+            position: "fixed", 
+            bottom: 24, 
+            left: "50%", 
+            transform: "translateX(-50%)",
+            maxWidth: "90%",
+            background: toast.type === "err" ? "#ff4d00" : toast.type === "warn" ? "#ff9900" : "#25d366", 
+            color: "#fff", 
+            padding: "14px 24px", 
+            borderRadius: 12, 
+            fontSize: 14, 
+            fontWeight: 600,
+            boxShadow: "0 10px 40px rgba(0,0,0,0.4)",
+            zIndex: 1000,
+            animation: "slideUp 0.3s ease"
+          }}>
+            {toast.msg}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ============== MODO ADMIN ==============
+  return (
+    <div style={{ minHeight: "100vh", background: "#0a0a0f", color: "#e8e4dc", fontFamily: "'Inter', sans-serif" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=Space+Mono:wght@400;700&display=swap');
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: #0a0a0f; }
+        ::-webkit-scrollbar-thumb { background: #25d366; border-radius: 3px; }
+        .tab-btn { background: none; border: none; padding: 12px 24px; font-size: 13px; font-weight: 700; color: #666; border-bottom: 2px solid transparent; transition: all 0.2s; cursor: pointer; }
+        .tab-btn:hover { color: #aaa; }
+        .tab-btn.active { color: #25d366; border-bottom-color: #25d366; }
+      `}</style>
+
+      {/* Header */}
+      <div style={{ background: "#16161f", borderBottom: "1px solid #2a2a3e", padding: "0 24px" }}>
+        <div style={{ maxWidth: 1200, margin: "0 auto", display: "flex", alignItems: "center", justifyContent: "space-between", height: 64 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <div style={{ width: 6, height: 24, background: "#25d366", borderRadius: 2 }} />
+            <span style={{ fontSize: 18, fontWeight: 800 }}>CONTROL ASISTENCIA</span>
+            <span style={{ fontSize: 11, color: "#444", letterSpacing: "0.12em", marginTop: 2 }}>PANEL ADMIN</span>
+          </div>
+          <button onClick={() => setModo("vendedor")} style={{ background: "none", border: "1px solid #2a2a3e", color: "#888", padding: "8px 16px", fontSize: 12, borderRadius: 6, cursor: "pointer" }}>
+            Vista vendedor
+          </button>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div style={{ borderBottom: "1px solid #1e1e28", padding: "0 24px", background: "#16161f" }}>
+        <div style={{ maxWidth: 1200, margin: "0 auto", display: "flex", gap: 4 }}>
+          {[
+            { key: "registros", label: "Registros", icon: <Clock size={14} /> },
+            { key: "resumen", label: "Resumen", icon: <BarChart3 size={14} /> },
+            { key: "config", label: "Configuración", icon: <Settings size={14} /> },
+          ].map((t) => (
+            <button key={t.key} className={`tab-btn ${tab === t.key ? "active" : ""}`} onClick={() => setTab(t.key)} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {t.icon}
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div style={{ maxWidth: 1200, margin: "0 auto", padding: "24px" }}>
+        {tab === "registros" && (
+          <div>
+            <div style={{ display: "flex", gap: 12, marginBottom: 20, flexWrap: "wrap" }}>
+              <select 
+                value={sucursalFiltro} 
+                onChange={e => setSucursalFiltro(e.target.value)}
+                style={{ background: "#16161f", border: "1px solid #2a2a3e", color: "#fff", padding: "10px 14px", fontSize: 13, borderRadius: 6 }}
+              >
+                <option value="todas">Todas las sucursales</option>
+                {sucursales.map(s => (
+                  <option key={s.id} value={s.id}>{s.nombre}</option>
+                ))}
+              </select>
+              
+              <input 
+                type="date" 
+                value={periodo.inicio} 
+                onChange={e => setPeriodo({ ...periodo, inicio: e.target.value })}
+                style={{ background: "#16161f", border: "1px solid #2a2a3e", color: "#fff", padding: "10px 14px", fontSize: 13, borderRadius: 6 }}
+              />
+              <span style={{ color: "#444", display: "flex", alignItems: "center" }}>→</span>
+              <input 
+                type="date" 
+                value={periodo.fin} 
+                onChange={e => setPeriodo({ ...periodo, fin: e.target.value })}
+                style={{ background: "#16161f", border: "1px solid #2a2a3e", color: "#fff", padding: "10px 14px", fontSize: 13, borderRadius: 6 }}
+              />
+              {(periodo.inicio || periodo.fin || sucursalFiltro !== "todas") && (
+                <button onClick={() => { setPeriodo({ inicio: "", fin: "" }); setSucursalFiltro("todas"); }} style={{ background: "none", border: "1px solid #2a2a3e", color: "#888", padding: "8px 16px", fontSize: 12, borderRadius: 6, cursor: "pointer" }}>
+                  Limpiar filtros
+                </button>
+              )}
+              <span style={{ color: "#444", fontSize: 12, marginLeft: "auto", display: "flex", alignItems: "center" }}>{registrosFiltrados.length} registros</span>
+            </div>
+
+            <div style={{ background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 8, overflow: "hidden" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr style={{ background: "#0a0a0f", borderBottom: "1px solid #2a2a3e" }}>
+                    {["Fecha", "Sucursal", "Vendedor", "Hora", "Estatus", "Distancia", "Minutos", "Descuento"].map(h => (
+                      <th key={h} style={{ padding: "12px 16px", fontSize: 11, fontWeight: 700, color: "#666", textAlign: "left", letterSpacing: "0.1em", textTransform: "uppercase" }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {registrosFiltrados.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} style={{ padding: "40px", textAlign: "center", color: "#444" }}>Sin registros en el periodo</td>
+                    </tr>
+                  ) : (
+                    registrosFiltrados.map(r => {
+                      const est = getEstatus(r.hora, r.esFalta);
+                      const mins = calcularRetardo(r.hora);
+                      const desc = calcularDescuento(r.hora, r.esFalta);
+                      return (
+                        <tr key={r.id} style={{ borderBottom: "1px solid #1e1e28" }}>
+                          <td style={{ padding: "12px 16px", fontSize: 12, color: "#666" }}>{formatDate(r.fecha)}</td>
+                          <td style={{ padding: "12px 16px", fontSize: 12, color: "#888" }}>{r.sucursal || "—"}</td>
+                          <td style={{ padding: "12px 16px", fontSize: 13, fontWeight: 600 }}>{r.vendedor}</td>
+                          <td style={{ padding: "12px 16px", fontFamily: "'Space Mono', monospace", fontSize: 13 }}>{r.hora || "—"}</td>
+                          <td style={{ padding: "12px 16px" }}>
+                            <span style={{ 
+                              display: "inline-block",
+                              padding: "4px 10px",
+                              borderRadius: 4,
+                              fontSize: 11,
+                              fontWeight: 700,
+                              background: est === "A TIEMPO" ? "rgba(37, 211, 102, 0.1)" : est === "RETARDO" ? "rgba(255, 153, 0, 0.1)" : "rgba(255, 77, 0, 0.1)",
+                              color: est === "A TIEMPO" ? "#25d366" : est === "RETARDO" ? "#ff9900" : "#ff4d00",
+                              border: `1px solid ${est === "A TIEMPO" ? "rgba(37, 211, 102, 0.3)" : est === "RETARDO" ? "rgba(255, 153, 0, 0.3)" : "rgba(255, 77, 0, 0.3)"}`
+                            }}>
+                              {est}
+                            </span>
+                          </td>
+                          <td style={{ padding: "12px 16px", fontSize: 12 }}>
+                            {r.ubicacion ? (
+                              <span style={{ color: r.ubicacion.dentroDeLimite ? "#25d366" : "#ff9900" }}>
+                                {r.ubicacion.distancia}m {!r.ubicacion.dentroDeLimite && "⚠️"}
+                              </span>
+                            ) : "—"}
+                          </td>
+                          <td style={{ padding: "12px 16px", fontFamily: "'Space Mono', monospace", fontSize: 13, color: mins > 0 ? "#ff9900" : "#666" }}>
+                            {mins > 0 ? `${mins} min` : "—"}
+                          </td>
+                          <td style={{ padding: "12px 16px", fontFamily: "'Space Mono', monospace", fontSize: 14, fontWeight: 700, color: desc > 0 ? "#ff4d00" : "#666" }}>
+                            {desc > 0 ? formatPeso(desc) : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "resumen" && (
+          <div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 16, marginBottom: 24 }}>
+              {[
+                { label: "Total Registros", val: registrosFiltrados.length, color: "#e8e4dc" },
+                { label: "Retardos", val: registrosFiltrados.filter(r => !r.esFalta && calcularRetardo(r.hora) > 0).length, color: "#ff9900" },
+                { label: "Faltas", val: registrosFiltrados.filter(r => r.esFalta).length, color: "#ff4d00" },
+                { label: "Fuera de rango", val: registrosFiltrados.filter(r => r.ubicacion && !r.ubicacion.dentroDeLimite).length, color: "#ff9900" },
+              ].map((s, i) => (
+                <div key={i} style={{ background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 8, padding: 20 }}>
+                  <div style={{ fontSize: 11, color: "#666", marginBottom: 8, letterSpacing: "0.1em", textTransform: "uppercase" }}>{s.label}</div>
+                  <div style={{ fontSize: 32, fontWeight: 800, color: s.color }}>{s.val}</div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 8, overflow: "hidden" }}>
+              <div style={{ padding: "20px 24px", borderBottom: "1px solid #2a2a3e" }}>
+                <div style={{ fontSize: 14, fontWeight: 700 }}>Resumen por Vendedor</div>
+              </div>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr style={{ background: "#0a0a0f", borderBottom: "1px solid #2a2a3e" }}>
+                    {["Vendedor", "Registros", "A Tiempo", "Retardos", "Faltas", "Fuera", "Min. Ret.", "Desc. Ret.", "Desc. Faltas", "TOTAL"].map(h => (
+                      <th key={h} style={{ padding: "12px 16px", fontSize: 11, fontWeight: 700, color: "#666", textAlign: h === "Vendedor" ? "left" : "center", letterSpacing: "0.1em", textTransform: "uppercase" }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {resumenPorVendedor().filter(v => v.totalDias > 0).map(v => (
+                    <tr key={v.nombre} style={{ borderBottom: "1px solid #1e1e28" }}>
+                      <td style={{ padding: "12px 16px", fontWeight: 700 }}>{v.nombre}</td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", color: "#666" }}>{v.totalDias}</td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", color: "#25d366", fontWeight: 700 }}>{v.aTiempo}</td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", color: v.retardos > 0 ? "#ff9900" : "#333", fontWeight: v.retardos > 0 ? 700 : 400 }}>{v.retardos}</td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", color: v.faltas > 0 ? "#ff4d00" : "#333", fontWeight: v.faltas > 0 ? 700 : 400 }}>{v.faltas}</td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", color: v.fueraDeRango > 0 ? "#ff9900" : "#333", fontWeight: v.fueraDeRango > 0 ? 700 : 400 }}>{v.fueraDeRango}</td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", fontFamily: "'Space Mono', monospace", color: "#888" }}>{v.totalMins > 0 ? `${v.totalMins}` : "—"}</td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", fontFamily: "'Space Mono', monospace", color: v.descRetardos > 0 ? "#ff9900" : "#333" }}>
+                        {v.descRetardos > 0 ? formatPeso(v.descRetardos) : "—"}
+                      </td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", fontFamily: "'Space Mono', monospace", color: v.descFaltas > 0 ? "#ff4d00" : "#333" }}>
+                        {v.descFaltas > 0 ? formatPeso(v.descFaltas) : "—"}
+                      </td>
+                      <td style={{ padding: "12px 16px", textAlign: "center", fontFamily: "'Space Mono', monospace", fontSize: 16, fontWeight: 800, color: v.total > 0 ? "#ff4d00" : "#25d366" }}>
+                        {v.total > 0 ? formatPeso(v.total) : "$0"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "config" && (
+          <div style={{ maxWidth: 800 }}>
+            <div style={{ background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 8, padding: 24, marginBottom: 16 }}>
+              <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 16 }}>🏪 Gestión de Sucursales</div>
+              
+              {sucursales.map((sucursal, idx) => (
+                <div key={sucursal.id} style={{ background: "#0a0a0f", border: "1px solid #2a2a3e", borderRadius: 8, padding: 20, marginBottom: 12 }}>
+                  <div style={{ display: "grid", gap: 12 }}>
+                    <div>
+                      <label style={{ display: "block", fontSize: 11, color: "#666", marginBottom: 6, textTransform: "uppercase" }}>Nombre de la sucursal</label>
+                      <input 
+                        type="text" 
+                        value={sucursal.nombre}
+                        onChange={e => {
+                          const updated = [...sucursales];
+                          updated[idx].nombre = e.target.value;
+                          setSucursales(updated);
+                        }}
+                        style={{ width: "100%", background: "#16161f", border: "1px solid #2a2a3e", color: "#fff", padding: "10px 14px", fontSize: 13, borderRadius: 6 }}
+                      />
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+                      <div>
+                        <label style={{ display: "block", fontSize: 11, color: "#666", marginBottom: 6, textTransform: "uppercase" }}>Latitud</label>
+                        <input 
+                          type="number" 
+                          step="0.000001"
+                          value={sucursal.lat}
+                          onChange={e => {
+                            const updated = [...sucursales];
+                            updated[idx].lat = parseFloat(e.target.value);
+                            setSucursales(updated);
+                          }}
+                          style={{ width: "100%", background: "#16161f", border: "1px solid #2a2a3e", color: "#fff", padding: "10px 14px", fontSize: 13, borderRadius: 6 }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ display: "block", fontSize: 11, color: "#666", marginBottom: 6, textTransform: "uppercase" }}>Longitud</label>
+                        <input 
+                          type="number" 
+                          step="0.000001"
+                          value={sucursal.lng}
+                          onChange={e => {
+                            const updated = [...sucursales];
+                            updated[idx].lng = parseFloat(e.target.value);
+                            setSucursales(updated);
+                          }}
+                          style={{ width: "100%", background: "#16161f", border: "1px solid #2a2a3e", color: "#fff", padding: "10px 14px", fontSize: 13, borderRadius: 6 }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ display: "block", fontSize: 11, color: "#666", marginBottom: 6, textTransform: "uppercase" }}>Radio (m)</label>
+                        <input 
+                          type="number" 
+                          value={sucursal.radio}
+                          onChange={e => {
+                            const updated = [...sucursales];
+                            updated[idx].radio = parseInt(e.target.value);
+                            setSucursales(updated);
+                          }}
+                          style={{ width: "100%", background: "#16161f", border: "1px solid #2a2a3e", color: "#fff", padding: "10px 14px", fontSize: 13, borderRadius: 6 }}
+                        />
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 11, color: "#666", padding: "8px 12px", background: "#16161f", borderRadius: 6 }}>
+                      📍 <a href={`https://www.google.com/maps?q=${sucursal.lat},${sucursal.lng}`} target="_blank" rel="noopener noreferrer" style={{ color: "#25d366", textDecoration: "none" }}>
+                        Ver en Google Maps
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              ))}
+              
+              <button 
+                onClick={() => { saveSucursales(sucursales); showToast("Sucursales guardadas"); }}
+                style={{ width: "100%", background: "#25d366", color: "#fff", border: "none", padding: "12px 24px", fontSize: 13, fontWeight: 700, borderRadius: 6, cursor: "pointer" }}
+              >
+                Guardar Cambios
+              </button>
+            </div>
+
+            <div style={{ background: "#16161f", border: "1px solid #2a2a3e", borderRadius: 8, padding: 24 }}>
+              <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 8 }}>ℹ️ Cómo obtener coordenadas GPS</div>
+              <div style={{ fontSize: 12, color: "#666", lineHeight: 1.8 }}>
+                1. Abre <a href="https://www.google.com/maps" target="_blank" rel="noopener noreferrer" style={{ color: "#25d366" }}>Google Maps</a><br />
+                2. Haz clic derecho en la ubicación de tu sucursal<br />
+                3. Verás las coordenadas en la parte superior (ej: 19.4326, -99.1332)<br />
+                4. Haz clic sobre ellas para copiarlas<br />
+                5. Pégalas aquí arriba
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Toast */}
+      {toast && (
+        <div style={{ 
+          position: "fixed", 
+          bottom: 24, 
+          right: 24,
+          background: toast.type === "err" ? "#ff4d00" : toast.type === "warn" ? "#ff9900" : "#25d366", 
+          color: "#fff", 
+          padding: "14px 24px", 
+          borderRadius: 8, 
+          fontSize: 13, 
+          fontWeight: 600,
+          boxShadow: "0 10px 40px rgba(0,0,0,0.4)",
+          zIndex: 1000
+        }}>
+          {toast.msg}
+        </div>
+      )}
+    </div>
+  );
+}
